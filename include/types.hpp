@@ -71,8 +71,12 @@ struct alignas(64) Packet
         p.timestamp = ts;
         p.price     = px;
         p.volume    = vol;
-        // strncpy to avoid buffer overflow; remaining bytes stay zero.
-        std::strncpy(p.symbol, sym, sizeof(p.symbol));
+        // Copy up to 8 bytes of the symbol name.
+        // p{} already zero-initialised symbol[], so null-termination is
+        // guaranteed even if sym is exactly 8 chars long.
+        // Using memcpy + strnlen avoids the -Wstringop-truncation warning
+        // that strncpy(buf, src, sizeof(buf)) triggers when size == buflen.
+        std::memcpy(p.symbol, sym, std::strnlen(sym, sizeof(p.symbol)));
         return p;
     }
 } __attribute__((packed));

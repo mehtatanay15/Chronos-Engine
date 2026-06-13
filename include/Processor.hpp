@@ -127,12 +127,14 @@ public:
     // v2 constructor: takes both the packet ring and the signal ring.
     Processor(PacketRingBuffer& ring, SignalRingBuffer& sig_ring)
         : ring_(ring)
+        // table_ is default-constructed (no entry in list needed).
+        // strategy_ is declared before the atomics — must be listed first.
+        , strategy_(sig_ring)
         , running_(false)
         , packets_processed_(0)
         , total_latency_ns_(0)
         , min_latency_ns_(std::numeric_limits<uint64_t>::max())
         , max_latency_ns_(0)
-        , strategy_(sig_ring)
     {}
 
     Processor(const Processor&)            = delete;
