@@ -74,9 +74,12 @@ struct alignas(64) Packet
         // Copy up to 8 bytes of the symbol name.
         // p{} already zero-initialised symbol[], so null-termination is
         // guaranteed even if sym is exactly 8 chars long.
-        // Using memcpy + strnlen avoids the -Wstringop-truncation warning
-        // that strncpy(buf, src, sizeof(buf)) triggers when size == buflen.
-        std::memcpy(p.symbol, sym, std::strnlen(sym, sizeof(p.symbol)));
+        // A manual loop avoids -Wstringop-truncation warnings from strncpy
+        // and avoids portability issues with std::strnlen.
+        for (std::size_t i = 0; i < sizeof(p.symbol) && sym[i] != '\0'; ++i)
+        {
+            p.symbol[i] = sym[i];
+        }
         return p;
     }
 } __attribute__((packed));
