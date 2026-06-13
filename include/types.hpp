@@ -90,3 +90,71 @@ struct alignas(64) SymbolStats
         ++tick_count;
     }
 };
+
+// =============================================================================
+// v2 Data Models — Order Book, Strategy Signals
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// SignalType — the category of a trading signal emitted by StrategyEngine.
+//
+// Each type corresponds to a distinct market condition detected by one of the
+// strategy rules running inside the Processor thread.
+// ---------------------------------------------------------------------------
+enum class SignalType : uint8_t
+{
+    BUY          = 0,  // Bullish: fast EWMA crossed above slow EWMA (golden cross)
+                       //  OR price touched lower Bollinger Band (mean-reversion buy)
+    SELL         = 1,  // Bearish: fast EWMA crossed below slow EWMA (death cross)
+                       //  OR price touched upper Bollinger Band (mean-reversion sell)
+    VOLUME_SPIKE = 2,  // Volume burst > 3x rolling average — likely institutional order or news
+    SPREAD_WIDE  = 3,  // Bid-ask spread > 5x baseline — low liquidity / market stress
+    VELOCITY     = 4,  // Price moved > 0.5% in 8 ticks — possible news event or algo cascade
+};
+
+// Human-readable name — used in CSV output and console reporting.
+[[nodiscard]] inline const char* signalTypeName(SignalType t) noexcept
+{
+    switch (t)
+    {
+        case SignalType::BUY:          return "BUY";
+        case SignalType::SELL:         return "SELL";
+        case SignalType::VOLUME_SPIKE: return "VOL_SPIKE";
+        case SignalType::SPREAD_WIDE:  return "SPREAD_WIDE";
+        case SignalType::VELOCITY:     return "VELOCITY";
+        default:                       return "UNKNOWN";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OrderSignal — one trading signal emitted by the StrategyEngine.
+//
+// Written to the SignalRingBuffer by the Processor thread (Core 2) and
+// consumed by the OrderWriter thread (Core 3) which logs it to signals.csv.
+//
+// Field layout chosen to fit exactly in one 64-byte cache line so that a
+// sequential scan of the signal ring never splits a signal across two lines.
+// ---------------------------------------------------------------------------
+struct alignas(64) OrderSignal
+{
+    uint64_t   timestamp_ns;    // 8 — CLOCK_MONOTONIC_RAW when signal fired
+    double     trigger_price;   // 8 — the price that caused this signal
+    double     ewma_price;      // 8 — slow EWMA at signal time (reference)
+    double     deviation_pct;   // 8 — % deviation of price from reference
+    uint64_t   volume;          // 8 — volume of the triggering tick
+    char       symbol[8];       // 8 — null-padded ticker symbol
+    SignalType type;            // 1 — which strategy fired
+    char       _pad[7];         // 7 — padding → total = 56 bytes < 64 bytes
+};
+
+static_assert(sizeof(OrderSignal) <= 64,
+    "OrderSignal exceeds one cache line. Remove fields or restructure.");
+
+// ---------------------------------------------------------------------------
+// PriceLevel — one resting order level in the synthetic L2 order book.
+// ---------------------------------------------------------------------------
+struct PriceLevel
+{
+    double   price    = 0.0;  // price of this level
+    uint64_t quantity = 0;    // resting quantity (shares / contracts)
+};

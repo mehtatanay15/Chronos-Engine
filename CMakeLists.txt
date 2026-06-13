@@ -1,49 +1,35 @@
-# ==============================================================================
-# CMakeLists.txt — Chronos: Low-Latency Packet Processing Engine
-# ==============================================================================
-#
-# BUILD INSTRUCTIONS (Linux only — requires GCC 11+ or Clang 14+):
-#
-#   mkdir -p build && cd build
-#   cmake .. -DCMAKE_BUILD_TYPE=Release
-#   make -j$(nproc)
-#   sudo ./chronos_engine          # sudo for SCHED_FIFO + thread pinning
-#
-# COMPILER FLAGS RATIONALE
-#   -O3              : Maximum optimization — enables auto-vectorisation,
-#                      loop unrolling, and aggressive inlining.
-#   -march=native    : Generate instructions for the host CPU's exact ISA
-#                      (e.g., AVX-512, POPCNT, LZCNT).  Non-portable but
-#                      critical for single-machine HFT systems.
-#   -flto            : Link-Time Optimization — allows the compiler to
-#                      inline across translation unit boundaries, which is
-#                      important for the hot path (push/pop calls).
-#   -pthread         : Link pthreads (required for thread affinity APIs).
-#   -fno-exceptions  : Disable C++ exception overhead on the hot path.
-#                      Our hot-path code uses error codes / noexcept.
-#   -fno-rtti        : Disable run-time type information (dynamic_cast etc.)
-#                      — not used in HFT code.
-#   -DNDEBUG         : Disable assert() — no runtime checks on hot path.
-#   -Wall / -Wextra  : Catch likely bugs at compile time.
-#   -Wpedantic       : Enforce strict C++20 conformance.
-# ==============================================================================
-
 cmake_minimum_required(VERSION 3.20)
 project(ChronosEngine
-    VERSION     1.0.0
-    DESCRIPTION "Low-Latency UDP Packet Processing Engine — HFT Ticker Plant"
+    VERSION     2.0.0
+    DESCRIPTION "Low-Latency UDP Packet Processing Engine — HFT Ticker Plant v2"
     LANGUAGES   CXX
 )
 
-# ---------------------------------------------------------------------------
-# Require C++20 for concepts, std::optional, [[likely]]/[[unlikely]], etc.
-# ---------------------------------------------------------------------------
 set(CMAKE_CXX_STANDARD          20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS        OFF)   # Use -std=c++20, not -std=gnu++20
+set(CMAKE_CXX_EXTENSIONS        OFF)
 
 # ---------------------------------------------------------------------------
-# Compiler options — applied only to our targets, not to dependencies.
+# Platform guard — Linux only (POSIX sockets, pthreads, pthread_setaffinity_np)
+# ---------------------------------------------------------------------------
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR
+        "Chronos Engine requires Linux (POSIX sockets + pthread_setaffinity_np)."
+    )
+endif()
+
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------------------
+# Compiler flags — shared by both targets.
+# -O3              max optimisation (vectorise, unroll, inline aggressively)
+# -march=native    target host CPU ISA (AVX2, LZCNT, POPCNT, etc.)
+# -flto            link-time optimisation — inlines across TUs (push/pop paths)
+# -fno-exceptions  no C++ exception tables — saves ~5% binary size, eliminates
+#                  hidden stack-unwind overhead on the hot path.
+# -fno-rtti        no RTTI — dynamic_cast / typeid not used.
+# -DNDEBUG         disables assert() on the hot path.
 # ---------------------------------------------------------------------------
 set(CHRONOS_COMPILE_OPTIONS
     -O3
@@ -55,77 +41,83 @@ set(CHRONOS_COMPILE_OPTIONS
     -Wall
     -Wextra
     -Wpedantic
-    -Wno-unused-parameter       # Suppress warnings in placeholder args
+    -Wno-unused-parameter
+)
+
+set(CHRONOS_LINK_OPTIONS
+    -flto
 )
 
 # ---------------------------------------------------------------------------
-# Platform guard — this project is Linux-only (POSIX sockets, pthreads).
-# ---------------------------------------------------------------------------
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR
-        "Chronos Engine requires Linux (POSIX sockets + pthread_setaffinity_np)."
-    )
-endif()
-
-# ---------------------------------------------------------------------------
-# Find pthreads — required for thread affinity and SCHED_FIFO.
-# ---------------------------------------------------------------------------
-set(THREADS_PREFER_PTHREAD_FLAG ON)
-find_package(Threads REQUIRED)
-
-# ---------------------------------------------------------------------------
-# chronos_engine — the main executable.
+# Target 1: chronos_engine — the main trading engine
 # ---------------------------------------------------------------------------
 add_executable(chronos_engine
     src/main.cpp
-    # All other modules are header-only (.hpp), included via include/.
-    # If you later split Processor.cpp / UDPReceiver.cpp out of the headers,
-    # add them here:
-    # src/UDPReceiver.cpp
-    # src/Processor.cpp
 )
 
-target_include_directories(chronos_engine
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
+target_include_directories(chronos_engine PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_compile_options(chronos_engine
-    PRIVATE
-        ${CHRONOS_COMPILE_OPTIONS}
-)
-
-target_link_options(chronos_engine
-    PRIVATE
-        -flto           # Must also be passed to linker for LTO to work.
-)
-
-target_link_libraries(chronos_engine
-    PRIVATE
-        Threads::Threads    # -lpthread
-        rt                  # -lrt for clock_gettime on older glibc
-)
+target_compile_options(chronos_engine PRIVATE ${CHRONOS_COMPILE_OPTIONS})
+target_link_options(chronos_engine    PRIVATE ${CHRONOS_LINK_OPTIONS})
+target_link_libraries(chronos_engine  PRIVATE Threads::Threads rt)
 
 # ---------------------------------------------------------------------------
-# Installation (optional — useful for packaging).
+# Target 2: generate_pcap — standalone market data PCAP generator tool.
+#
+# This tool generates a standard pcap file with 8 embedded market scenarios
+# (flash crash, trending, block trade, mean reversion, liquidity stress, etc.)
+# designed to exercise all 5 strategies in the StrategyEngine.
+#
+# The generator does NOT use -fno-exceptions because it is not on the hot path.
+# It uses <random> (for GBM simulation) which benefits from exceptions for
+# normal_distribution parameter validation.
+#
+# Usage (from build directory):
+#   ./generate_pcap                        # outputs market_data_test.pcap
+#   ./generate_pcap custom_name.pcap       # custom output path
 # ---------------------------------------------------------------------------
-install(TARGETS chronos_engine
-    RUNTIME DESTINATION bin
+add_executable(generate_pcap
+    tools/generate_market_pcap.cpp
 )
 
+target_include_directories(generate_pcap PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+# Note: generate_pcap intentionally uses a different flag set.
+# It keeps exceptions and does not use -march=native for portability
+# (you might want to run it on a different machine than the trading engine).
+target_compile_options(generate_pcap PRIVATE
+    -O2
+    -Wall
+    -Wextra
+)
+
+target_link_libraries(generate_pcap PRIVATE Threads::Threads)
+
 # ---------------------------------------------------------------------------
-# Print a helpful summary after configuration.
+# Installation
+# ---------------------------------------------------------------------------
+install(TARGETS chronos_engine generate_pcap RUNTIME DESTINATION bin)
+
+# ---------------------------------------------------------------------------
+# Summary message
 # ---------------------------------------------------------------------------
 message(STATUS "")
-message(STATUS "╔══════════════════════════════════════════════╗")
-message(STATUS "║     Chronos Engine — Build Configuration     ║")
-message(STATUS "╠══════════════════════════════════════════════╣")
+message(STATUS "╔══════════════════════════════════════════════════════╗")
+message(STATUS "║     Chronos Engine v2 — Build Configuration           ║")
+message(STATUS "╠══════════════════════════════════════════════════════╣")
 message(STATUS "║  Build type   : ${CMAKE_BUILD_TYPE}")
 message(STATUS "║  C++ standard : ${CMAKE_CXX_STANDARD}")
 message(STATUS "║  Compiler     : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 message(STATUS "║  System       : ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}")
-message(STATUS "╚══════════════════════════════════════════════╝")
+message(STATUS "╚══════════════════════════════════════════════════════╝")
 message(STATUS "")
-message(STATUS "  To build:  cd build && cmake .. && make -j\$(nproc)")
-message(STATUS "  To run:    sudo ./chronos_engine")
+message(STATUS "  Build:       cd build && cmake .. && make -j$(nproc)")
+message(STATUS "  Generate:    ./generate_pcap")
+message(STATUS "  Run (mock):  sudo ./chronos_engine")
+message(STATUS "  Run (pcap):  sudo ./chronos_engine --pcap market_data_test.pcap")
+message(STATUS "  Realtime:    sudo ./chronos_engine --pcap market_data_test.pcap --realtime")
 message(STATUS "")

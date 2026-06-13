@@ -1,8 +1,12 @@
 build/
-.vscode/
-.DS_Store
-*.swp
+chronos_engine
+generate_pcap
+*.pcap
+signals.csv
+scenario_report.txt
 *.o
 *.a
-*.so
-chronos_engine
+CMakeFiles/
+cmake_install.cmake
+Makefile
+CMakeCache.txt
