@@ -43,7 +43,7 @@
 #include <cstdio>
 #include <atomic>
 #include <array>
-#include <stdexcept>
+#include <cstdlib>
 
 #include "types.hpp"
 #include "RingBuffer.hpp"
@@ -207,16 +207,22 @@ private:
         // AF_INET = IPv4, SOCK_DGRAM = UDP, 0 = default protocol.
         fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
         if (fd_ < 0)
-            throw std::runtime_error(
-                std::string("[UDPReceiver] socket() failed: ") + std::strerror(errno));
+        {
+            // -fno-exceptions is active: abort on fatal init failure.
+            // On the hot path exceptions are never used; init failures are
+            // truly unrecoverable, so std::abort() is the correct response.
+            std::fprintf(stderr, "[UDPReceiver] FATAL: socket() failed: %s\n", std::strerror(errno));
+            std::abort();
+        }
 
         // SO_REUSEADDR — allows rapid restart after crash without waiting
         // for the OS TIME_WAIT expiry on the port.
         int yes = 1;
         if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) < 0)
-            throw std::runtime_error(
-                std::string("[UDPReceiver] setsockopt(SO_REUSEADDR): ") +
-                std::strerror(errno));
+        {
+            std::fprintf(stderr, "[UDPReceiver] FATAL: setsockopt(SO_REUSEADDR): %s\n", std::strerror(errno));
+            std::abort();
+        }
 
         // Maximise kernel receive buffer to 32 MB.  This absorbs burst traffic
         // while userspace is busy processing.  The actual size granted by the
@@ -229,9 +235,10 @@ private:
         // than SOCK_NONBLOCK at socket() creation for portability.
         int flags = ::fcntl(fd_, F_GETFL, 0);
         if (flags < 0 || ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) < 0)
-            throw std::runtime_error(
-                std::string("[UDPReceiver] fcntl(O_NONBLOCK): ") +
-                std::strerror(errno));
+        {
+            std::fprintf(stderr, "[UDPReceiver] FATAL: fcntl(O_NONBLOCK): %s\n", std::strerror(errno));
+            std::abort();
+        }
 
         // Bind to INADDR_ANY so we receive on all interfaces.
         struct sockaddr_in addr{};
@@ -240,9 +247,11 @@ private:
         addr.sin_port        = htons(port_);
 
         if (::bind(fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
-            throw std::runtime_error(
-                std::string("[UDPReceiver] bind() failed on port ") +
-                std::to_string(port_) + ": " + std::strerror(errno));
+        {
+            std::fprintf(stderr, "[UDPReceiver] FATAL: bind() failed on port %u: %s\n",
+                port_, std::strerror(errno));
+            std::abort();
+        }
 
         std::fprintf(stdout, "[UDPReceiver] Listening on UDP port %u (fd=%d).\n", port_, fd_);
     }

@@ -40,11 +40,11 @@
 #include <unistd.h>
 
 #include <thread>
-#include <stdexcept>
 #include <string>
 #include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 
 namespace os_utils
 {
@@ -88,10 +88,11 @@ namespace os_utils
             }
             else
             {
-                throw std::runtime_error(
-                    std::string("[os_utils] pthread_setaffinity_np failed: ") +
-                    std::strerror(ret)
-                );
+                // -fno-exceptions: fatal error, abort immediately.
+                std::fprintf(stderr,
+                    "[os_utils] FATAL: pthread_setaffinity_np failed: %s\n",
+                    std::strerror(ret));
+                std::abort();
             }
         }
         else

@@ -39,7 +39,7 @@
 #include <cstdint>
 #include <array>
 #include <atomic>
-#include <stdexcept>
+#include <cstdlib>
 
 #include "types.hpp"
 #include "os_utils.hpp"
@@ -149,8 +149,10 @@ private:
     {
         fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
         if (fd_ < 0)
-            throw std::runtime_error(
-                std::string("[MockSender] socket(): ") + std::strerror(errno));
+        {
+            std::fprintf(stderr, "[MockSender] FATAL: socket() failed: %s\n", std::strerror(errno));
+            std::abort();
+        }
 
         // Maximise kernel send buffer — mirrors the receiver's rmem setting.
         int sndbuf = 32 * 1024 * 1024;
@@ -160,8 +162,10 @@ private:
         dest_addr_.sin_family = AF_INET;
         dest_addr_.sin_port   = htons(port_);
         if (::inet_pton(AF_INET, host, &dest_addr_.sin_addr) != 1)
-            throw std::runtime_error(
-                std::string("[MockSender] inet_pton failed for host: ") + host);
+        {
+            std::fprintf(stderr, "[MockSender] FATAL: inet_pton failed for host: %s\n", host);
+            std::abort();
+        }
     }
 
     // Build N_SYMBOLS distinct packet templates once at startup.
