@@ -226,7 +226,11 @@ public:
             const uint32_t header_skip = (link_type_ == LINKTYPE_ETHERNET)
                 ? TOTAL_L2L3L4_ETH : TOTAL_L2L3L4_NULL;
 
-            if (pkt_hdr.incl_len < header_skip + sizeof(Packet))
+            // --- Length check: wire payload is PKT_WIRE_SIZE (28), not sizeof(Packet) (64).
+            // alignas(64) adds 36 bytes of tail padding to the in-memory struct that
+            // are NOT written to the pcap file. Using sizeof(Packet) here would cause
+            // every frame to fail the check and be skipped.
+            if (pkt_hdr.incl_len < header_skip + PKT_WIRE_SIZE)
             {
                 // Packet too short to contain a full Packet struct — skip it.
                 std::fseek(pcap_, static_cast<long>(pkt_hdr.incl_len), SEEK_CUR);
@@ -237,8 +241,14 @@ public:
             // Skip Ethernet/NULL + IPv4 + UDP headers.
             if (std::fread(skip_buf, 1, header_skip, pcap_) != header_skip) break;
 
-            // --- Read the Packet struct from the UDP payload ----------------
-            if (std::fread(&pkt, sizeof(Packet), 1, pcap_) != 1) break;
+            // --- Read Packet fields individually from the 28-byte wire payload ---
+            // We cannot fread(&pkt, sizeof(Packet)) because sizeof(Packet) == 64
+            // but only 28 bytes were written. Read each field at its wire offset.
+            pkt = Packet{};
+            if (std::fread(&pkt.timestamp, sizeof(pkt.timestamp), 1, pcap_) != 1) break; // 8
+            if (std::fread(&pkt.price,     sizeof(pkt.price),     1, pcap_) != 1) break; // 8
+            if (std::fread(&pkt.volume,    sizeof(pkt.volume),    1, pcap_) != 1) break; // 4
+            if (std::fread( pkt.symbol,    sizeof(pkt.symbol),    1, pcap_) != 1) break; // 8
 
             // Overwrite the timestamp with the pcap record's timestamp.
             // This is critical for accurate end-to-end latency measurement:
@@ -246,10 +256,12 @@ public:
             // the true replay-to-processing latency.
             pkt.timestamp = pcap_ts_ns;
 
-            // Skip any remaining bytes in the captured packet beyond sizeof(Packet).
-            const uint32_t leftover = pkt_hdr.incl_len - header_skip - sizeof(Packet);
-            if (leftover > 0)
+            // Skip any remaining bytes in the captured packet beyond PKT_WIRE_SIZE.
+            if (pkt_hdr.incl_len > header_skip + PKT_WIRE_SIZE)
+            {
+                const uint32_t leftover = pkt_hdr.incl_len - header_skip - PKT_WIRE_SIZE;
                 std::fseek(pcap_, static_cast<long>(leftover), SEEK_CUR);
+            }
 
             // --- Send the packet via UDP to the UDPReceiver -----------------
             ssize_t sent = ::sendto(
@@ -265,9 +277,9 @@ public:
             {
                 if (errno == ENOBUFS || errno == EAGAIN)
                 {
-                    // Send buffer full — retry this packet.
+                    // Send buffer full — seek back by PKT_WIRE_SIZE + header to retry.
                     std::fseek(pcap_,
-                        -static_cast<long>(sizeof(Packet) + header_skip),
+                        -static_cast<long>(PKT_WIRE_SIZE + header_skip),
                         SEEK_CUR);
                     __builtin_ia32_pause();
                     continue;

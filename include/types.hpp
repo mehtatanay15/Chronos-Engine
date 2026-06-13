@@ -86,6 +86,23 @@ struct alignas(64) Packet
 static_assert(sizeof(Packet) <= 64,
     "Packet exceeds one cache line (64 bytes). Refactor to avoid extra memory latency.");
 
+// PKT_WIRE_SIZE — the number of bytes that a Packet occupies in a UDP
+// datagram / pcap file payload.
+//
+// sizeof(Packet) == 64 because alignas(64) forces the compiler to pad the
+// struct to a 64-byte multiple (36 bytes of tail padding are added after
+// the 28 bytes of actual fields).  Those padding bytes MUST NOT be written
+// to disk or sent in a datagram — only the 28 meaningful bytes travel on
+// the wire so that generator and replayer agree on the frame size.
+//
+//   timestamp  8 bytes
+//   price      8 bytes
+//   volume     4 bytes
+//   symbol     8 bytes
+//   ──────────────────
+//   total     28 bytes
+static constexpr uint32_t PKT_WIRE_SIZE = 28;
+
 // ---------------------------------------------------------------------------
 // SymbolStats — per-symbol rolling statistics maintained by the Processor.
 //
