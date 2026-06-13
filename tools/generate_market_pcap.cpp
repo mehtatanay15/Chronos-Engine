@@ -142,108 +142,83 @@ struct UDPHeader
     uint16_t checksum = 0x0000;
 } __attribute__((packed));
 
-// The complete frame written per captured packet.
-struct Frame
-{
-    EthernetHeader eth;
-    IPv4Header     ip;
-    UDPHeader      udp;
-    Packet         payload;
-} __attribute__((packed));
 
 // =============================================================================
 // Market data generator — Geometric Brownian Motion + events
 // =============================================================================
 
-// GBM step: S(t+dt) = S(t) * exp((µ - σ²/2)*dt + σ*sqrt(dt)*Z)
-// where Z ~ N(0,1).
-// dt = 1 tick (dimensionless — µ and σ are in per-tick units).
-static double gbm_step(double S, double mu, double sigma,
-                        std::mt19937& rng) noexcept
+// Packet wire size: only the actual fields, ignoring alignas padding.
+// Ethernet(14) + IPv4(20) + UDP(8) + Packet fields(28) = 70 bytes per frame.
+static constexpr uint32_t PKT_PAYLOAD_SIZE = 28; // timestamp(8)+price(8)+volume(4)+symbol(8)
+static constexpr uint32_t FRAME_WIRE_LEN   =
+    sizeof(EthernetHeader) + sizeof(IPv4Header) + sizeof(UDPHeader) + PKT_PAYLOAD_SIZE;
+
+// =============================================================================
+// write_packet — writes Ethernet + IPv4 + UDP headers then the Packet payload
+// as separate fwrite() calls. This avoids embedding alignas(64) Packet inside
+// a __attribute__((packed)) Frame struct, which causes alignment warnings.
+// =============================================================================
+static void write_packet(FILE* pcap_out, const Packet& pkt, uint64_t pcap_ts_us)
+{
+    // —— pcap record header ————————————————————————————————————————
+    PcapPacketHeader ph{};
+    ph.ts_sec   = static_cast<uint32_t>(pcap_ts_us / 1'000'000ULL);
+    ph.ts_usec  = static_cast<uint32_t>(pcap_ts_us % 1'000'000ULL);
+    ph.incl_len = FRAME_WIRE_LEN;
+    ph.orig_len = FRAME_WIRE_LEN;
+    std::fwrite(&ph, sizeof(ph), 1, pcap_out);
+
+    // —— Ethernet header (14 bytes) ——————————————————————————————
+    EthernetHeader eth{};
+    eth.dst[0]=0; eth.dst[1]=0; eth.dst[2]=0; eth.dst[3]=0; eth.dst[4]=0; eth.dst[5]=1;
+    eth.src[0]=0; eth.src[1]=0; eth.src[2]=0; eth.src[3]=0; eth.src[4]=0; eth.src[5]=2;
+    eth.ethertype = htons(0x0800);
+    std::fwrite(&eth, sizeof(eth), 1, pcap_out);
+
+    // —— IPv4 header (20 bytes) ———————————————————————————————
+    IPv4Header ip{};
+    ip.ver_ihl      = 0x45;
+    ip.dscp_ecn     = 0;
+    ip.total_length = htons(static_cast<uint16_t>(sizeof(IPv4Header) + sizeof(UDPHeader) + PKT_PAYLOAD_SIZE));
+    ip.id           = 0;
+    ip.flags_frag   = 0;
+    ip.ttl          = 64;
+    ip.protocol     = 17;
+    ip.checksum     = 0;
+    ip.src_ip       = htonl(0x7f000001);  // 127.0.0.1
+    ip.dst_ip       = htonl(0x7f000001);
+    std::fwrite(&ip, sizeof(ip), 1, pcap_out);
+
+    // —— UDP header (8 bytes) ——————————————————————————————————
+    UDPHeader udp{};
+    udp.src_port = htons(12345);
+    udp.dst_port = htons(9999);
+    udp.length   = htons(static_cast<uint16_t>(sizeof(UDPHeader) + PKT_PAYLOAD_SIZE));
+    udp.checksum = 0;
+    std::fwrite(&udp, sizeof(udp), 1, pcap_out);
+
+    // —— Packet payload (28 bytes — only the data fields, not the alignas gap) ——
+    // We write each field explicitly to avoid writing the 36-byte trailing
+    // padding that alignas(64) adds to Packet.
+    std::fwrite(&pkt.timestamp, sizeof(pkt.timestamp), 1, pcap_out);  // 8 bytes
+    std::fwrite(&pkt.price,     sizeof(pkt.price),     1, pcap_out);  // 8 bytes
+    std::fwrite(&pkt.volume,    sizeof(pkt.volume),    1, pcap_out);  // 4 bytes
+    std::fwrite( pkt.symbol,    sizeof(pkt.symbol),    1, pcap_out);  // 8 bytes
+}
+
+// GBM step: S(t+dt) = S(t) * exp((mu - sigma^2/2) + sigma*Z) where Z ~ N(0,1).
+static double gbm_step(double S, double mu, double sigma, std::mt19937& rng) noexcept
 {
     static std::normal_distribution<double> ndist(0.0, 1.0);
     return S * std::exp((mu - 0.5 * sigma * sigma) + sigma * ndist(rng));
 }
 
-// Log-normal volume: exp(µ + σ*Z) where Z ~ N(0,1).
-// Mean volume = exp(µ + σ²/2).
-static uint32_t logNormalVolume(double mu_log, double sigma_log,
-                                 std::mt19937& rng) noexcept
+// Log-normal volume: exp(mu_log + sigma_log*Z), clamped to minimum 10 shares.
+static uint32_t logNormalVolume(double mu_log, double sigma_log, std::mt19937& rng) noexcept
 {
     static std::normal_distribution<double> ndist(0.0, 1.0);
-    double v = std::exp(mu_log + sigma_log * ndist(rng));
-    return static_cast<uint32_t>(std::max(10.0, v));
-}
-
-// =============================================================================
-// ScenarioLog — records what events were embedded so the user can verify them.
-// =============================================================================
-struct Event
-{
-    std::string symbol;
-    uint64_t    tick;
-    std::string description;
-    std::string expected_signals;
-};
-
-// =============================================================================
-// write_packet — writes one Frame to the pcap file.
-// =============================================================================
-static void write_packet(FILE* pcap_out,
-                          const Frame& frame,
-                          uint64_t pcap_ts_us)
-{
-    const uint32_t frame_len = static_cast<uint32_t>(sizeof(Frame));
-
-    PcapPacketHeader pkt_hdr{};
-    pkt_hdr.ts_sec   = static_cast<uint32_t>(pcap_ts_us / 1'000'000ULL);
-    pkt_hdr.ts_usec  = static_cast<uint32_t>(pcap_ts_us % 1'000'000ULL);
-    pkt_hdr.incl_len = frame_len;
-    pkt_hdr.orig_len = frame_len;
-
-    std::fwrite(&pkt_hdr, sizeof(pkt_hdr), 1, pcap_out);
-    std::fwrite(&frame,   sizeof(frame),   1, pcap_out);
-}
-
-// =============================================================================
-// build_frame — populate a Frame for a given Packet, filling in L2/L3/L4.
-// =============================================================================
-static Frame build_frame(const Packet& pkt)
-{
-    Frame f{};
-
-    // Ethernet
-    f.eth.dst[0] = 0x00; f.eth.dst[1] = 0x00; f.eth.dst[2] = 0x00;
-    f.eth.dst[3] = 0x00; f.eth.dst[4] = 0x00; f.eth.dst[5] = 0x01;
-    f.eth.src[0] = 0x00; f.eth.src[1] = 0x00; f.eth.src[2] = 0x00;
-    f.eth.src[3] = 0x00; f.eth.src[4] = 0x00; f.eth.src[5] = 0x02;
-    f.eth.ethertype = htons(0x0800);
-
-    // IPv4
-    const uint16_t ip_total = static_cast<uint16_t>(
-        sizeof(IPv4Header) + sizeof(UDPHeader) + sizeof(Packet));
-    f.ip.ver_ihl      = 0x45;
-    f.ip.dscp_ecn     = 0x00;
-    f.ip.total_length = htons(ip_total);
-    f.ip.id           = 0x0000;
-    f.ip.flags_frag   = 0x0000;
-    f.ip.ttl          = 64;
-    f.ip.protocol     = 17;
-    f.ip.checksum     = 0x0000;
-    f.ip.src_ip       = htonl(0x7f000001);  // 127.0.0.1
-    f.ip.dst_ip       = htonl(0x7f000001);
-
-    // UDP
-    const uint16_t udp_len = static_cast<uint16_t>(sizeof(UDPHeader) + sizeof(Packet));
-    f.udp.src_port = htons(12345);
-    f.udp.dst_port = htons(9999);
-    f.udp.length   = htons(udp_len);
-    f.udp.checksum = 0x0000;
-
-    // Payload
-    f.payload = pkt;
-
-    return f;
+    return static_cast<uint32_t>(std::max(10.0,
+        std::exp(mu_log + sigma_log * ndist(rng))));
 }
 
 // =============================================================================
@@ -452,8 +427,7 @@ int main(int argc, char* argv[])
             );
 
             // Build and write the full Ethernet/IP/UDP/Payload frame.
-            Frame frame = build_frame(pkt);
-            write_packet(pcap_out, frame, pcap_ts_us);
+            write_packet(pcap_out, pkt, pcap_ts_us);
 
             pcap_ts_us += TICK_INTERVAL_US;
             ++total_packets;
@@ -468,14 +442,14 @@ int main(int argc, char* argv[])
     std::fprintf(report, "Time span: %.3f seconds of market data\n",
         static_cast<double>(pcap_ts_us - BASE_TS_US) / 1e6);
     std::fprintf(report, "Pcap file size: ~%lu KB\n",
-        (total_packets * sizeof(Frame)) / 1024);
+        (total_packets * FRAME_WIRE_LEN) / 1024);
     std::fclose(report);
 
     std::fprintf(stdout, "\nGeneration complete!\n");
     std::fprintf(stdout, "  Output file    : %s\n", out_path);
     std::fprintf(stdout, "  Total packets  : %lu\n", total_packets);
     std::fprintf(stdout, "  Pcap data size : ~%lu KB\n",
-        (total_packets * sizeof(Frame)) / 1024);
+        (total_packets * FRAME_WIRE_LEN) / 1024);
     std::fprintf(stdout, "  Scenario log   : scenario_report.txt\n");
     std::fprintf(stdout, "\nTo replay:\n");
     std::fprintf(stdout, "  sudo ./chronos_engine --pcap %s\n", out_path);

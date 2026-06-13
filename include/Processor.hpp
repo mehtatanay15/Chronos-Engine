@@ -25,22 +25,6 @@
 #include "OrderBook.hpp"
 #include "StrategyEngine.hpp"
 
-// Maximum number of distinct symbols the engine tracks simultaneously.
-static constexpr std::size_t MAX_SYMBOLS = 256;
-
-// ---------------------------------------------------------------------------
-// FNV-1a 32-bit hash — fast, branch-free, good distribution for short strings.
-// ---------------------------------------------------------------------------
-[[nodiscard]] inline uint32_t fnv1a_symbol(const char* sym, std::size_t len = 8) noexcept
-{
-    uint32_t hash = 2166136261u;
-    for (std::size_t i = 0; i < len && sym[i] != '\0'; ++i)
-    {
-        hash ^= static_cast<uint8_t>(sym[i]);
-        hash *= 16777619u;
-    }
-    return hash;
-}
 
 // ---------------------------------------------------------------------------
 // SymbolTable — open-addressing hash map backed by a fixed-size array.

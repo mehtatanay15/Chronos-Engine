@@ -16,6 +16,31 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cstddef>
+
+// ---------------------------------------------------------------------------
+// MAX_SYMBOLS — maximum number of distinct instruments tracked simultaneously.
+// 256 slots uses a power-of-two so the hash mod is a single AND instruction.
+// Shared by SymbolTable (Processor.hpp) and StrategyEngine (StrategyEngine.hpp).
+// ---------------------------------------------------------------------------
+static constexpr std::size_t MAX_SYMBOLS = 256;
+
+// ---------------------------------------------------------------------------
+// FNV-1a 32-bit hash — maps an 8-byte symbol string to a slot index.
+// Defined here so StrategyEngine.hpp can use it without depending on
+// Processor.hpp, which would create a circular include.
+// ---------------------------------------------------------------------------
+[[nodiscard]] inline uint32_t fnv1a_symbol(const char* sym,
+                                            std::size_t len = 8) noexcept
+{
+    uint32_t hash = 2166136261u;  // FNV offset basis
+    for (std::size_t i = 0; i < len && sym[i] != '\0'; ++i)
+    {
+        hash ^= static_cast<uint8_t>(sym[i]);
+        hash *= 16777619u;         // FNV prime
+    }
+    return hash;
+}
 
 // ---------------------------------------------------------------------------
 // Packet — represents a single market-tick received off the wire.
